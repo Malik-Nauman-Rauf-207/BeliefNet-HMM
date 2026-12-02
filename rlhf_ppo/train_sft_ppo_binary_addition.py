@@ -5,22 +5,29 @@ Pretrained NanoGPT  ->  SFT (supervised fine-tuning)  ->  PPO, in one run, for b
 Stage 0  measure the pretrained model (baseline).
 Stage 1  SFT on sft_data/sft_train.jsonl: response-token cross-entropy plus an auxiliary carry-in prediction loss,
          batches weighted across 2/4/8/16-bit (SFT_BATCH, close to the pretraining mix), validation on sft_data/sft_val.jsonl, best-validation
-         weights kept using 16-bit greedy accuracy (then 16-bit validation CE) for checkpoint selection. Saves under out_binary_addition_sft_ppo_embd128_mps/.
+         weights kept using 16-bit greedy accuracy (then 16-bit validation CE) for checkpoint selection. Saves under the selected --output-dir.
 Stage 2  PPO starting from the SFT model, with the SFT model as the frozen KL reference (standard RLHF), using a dense
          verifier reward: partial credit for each correct output bit, plus a completion bonus for exact output with <EOS>.
 End      table: base -> SFT -> SFT+PPO exact-match accuracy per scale (greedy and sampled) on the fixed eval set,
          i.e. how much SFT gained and how much PPO added on top.
 
 PPO details: temperature-1 sampling, eval-mode actor, response-token masking, per-bit rewards and terminal completion reward, masked GAE,
-per-scale batches (no padding), several clipped epochs with a KL early stop, detached critic with its own optimizer
+per-scale batches (no padding), one clipped epoch per rollout with a KL early stop, detached critic with its own optimizer
 and a short warm-up. Two fixes for 'PPO makes it worse after SFT': (1) advantage whitening has a std FLOOR, so a batch
 where every answer is already correct (rewards differ only by the tiny KL term) is not blown up into full-size noise
 updates; (2) PPO prompts include a share of hard carry-chain problems, where the failures actually are.
 
-Run from rlhf_ppo/ (needs sft_data/ from make_sft_dataset.py):   python train_sft_ppo_binary_addition.py
+Run from rlhf_ppo/ (uses the existing sft_data/):
+  python3 train_sft_ppo_binary_addition.py \\
+      --base-checkpoint ../NanoGPT/out_binary_addition_balanced_embd128_mps/ckpt.pt \\
+      --output-dir out_binary_addition_absolute_balanced_sft_ppo --device mps
+
+The same trainer accepts fixed- and learnable-RoPE checkpoints through
+--base-checkpoint and creates isolated output directories through --output-dir.
 """
 # >>> COMMON-BEGIN
 import copy
+import argparse
 import csv
 import json
 import math
@@ -44,16 +51,44 @@ if nanogpt_dir not in sys.path:
 from model import GPT, GPTConfig
 
 # ----------------------------------------------------------------------------- common settings
-device = 'mps' if torch.backends.mps.is_available() else 'cpu'
-base_ckpt_path = os.path.join(nanogpt_dir, 'out_binary_addition_multiscale_embd128_mps', 'ckpt.pt')
-OUTPUT_DIR = os.path.join(current_dir, 'out_binary_addition_sft_ppo_embd128_mps_klguard')
-SFT_DATA_DIR = os.path.join(current_dir, 'sft_data')
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run carry-supervised SFT followed by conservative PPO.")
+    parser.add_argument(
+        '--base-checkpoint',
+        default=os.path.join(nanogpt_dir, 'out_binary_addition_multiscale_embd128_mps', 'ckpt.pt'),
+        help='NanoGPT pretraining checkpoint to fine-tune (absolute or RoPE).',
+    )
+    parser.add_argument(
+        '--output-dir', default='out_binary_addition_sft_ppo_embd128_mps_klguard',
+        help='Run-specific output directory, relative to rlhf_ppo/ unless absolute.',
+    )
+    parser.add_argument('--sft-data-dir', default='sft_data',
+                        help='Existing SFT data directory, relative to rlhf_ppo/ unless absolute.')
+    parser.add_argument('--device', choices=('auto', 'mps', 'cuda', 'cpu'), default='auto')
+    parser.add_argument('--seed', type=int, default=0)
+    return parser.parse_args()
+
+
+ARGS = parse_args()
+
+
+def resolve_path(path):
+    return os.path.abspath(path if os.path.isabs(path) else os.path.join(current_dir, path))
+
+
+if ARGS.device == 'auto':
+    device = 'mps' if torch.backends.mps.is_available() else ('cuda' if torch.cuda.is_available() else 'cpu')
+else:
+    device = ARGS.device
+base_ckpt_path = resolve_path(ARGS.base_checkpoint)
+OUTPUT_DIR = resolve_path(ARGS.output_dir)
+SFT_DATA_DIR = resolve_path(ARGS.sft_data_dir)
 SCALES = [2, 4, 8, 16]          # operand bit-widths (the pretraining data is 6/17/33/44% of these)
 MAX_NEW_TOKENS = 18             # must cover the longest answer: (max scale + 1) bits + <EOS>
 EVAL_TOP_P = 0.9                # nucleus cutoff for sampled evaluation; PPO rollouts remain untruncated
 EVAL_TEMPERATURE = 1.0          # sampled-evaluation temperature; PPO rollouts remain at 1.0
 EVAL_PROMPTS_PER_SCALE = 200
-SEED = 0
+SEED = ARGS.seed
 
 random.seed(SEED)
 torch.manual_seed(SEED)
@@ -68,8 +103,13 @@ TOK_ADD, TOK_EQ, TOK_EOS, TOK_PAD = stoi['+'], stoi['='], stoi['<EOS>'], stoi['<
 def forward_with_hidden(gpt, idx):
     """Full-sequence logits (B, T, V) and final hidden states (B, T, n_embd) of a NanoGPT."""
     b, t = idx.size()
-    pos = torch.arange(0, t, dtype=torch.long, device=idx.device)
-    x = gpt.transformer.drop(gpt.transformer.wte(idx) + gpt.transformer.wpe(pos))
+    x = gpt.transformer.wte(idx)
+    if gpt.config.positional_embedding == 'absolute':
+        pos = torch.arange(0, t, dtype=torch.long, device=idx.device)
+        x = x + gpt.transformer.wpe(pos)
+    elif gpt.config.positional_embedding != 'rope':
+        raise ValueError(f"Unsupported positional embedding: {gpt.config.positional_embedding}")
+    x = gpt.transformer.drop(x)
     for block in gpt.transformer.h:
         x = block(x)
     h = gpt.transformer.ln_f(x)
@@ -233,7 +273,7 @@ def write_csv(path, rows):
 # >>> SFT-BEGIN
 # ----------------------------------------------------------------------------- SFT settings
 SFT_STEPS = 4000
-SFT_BATCH = {2: 8, 4: 16, 8: 24, 16: 64}   # examples per scale per step (~ the 6/17/33/44% pretraining mix)
+SFT_BATCH = {2: 8, 4: 16, 8: 24, 16: 64}   # weighted batches; gives extra focus to long-width addition
 SFT_LR = 5e-5
 SFT_LR_MIN_FRAC = 0.1           # cosine decay to this fraction of SFT_LR
 SFT_WARMUP_STEPS = 30
@@ -703,6 +743,13 @@ if __name__ == "__main__":
     print(f"[*] SFT/PPO device: {device}")
     if device == 'mps' and not torch.backends.mps.is_available():
         raise RuntimeError("MPS was selected but is not available in this PyTorch installation")
+    if device == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was selected but is not available in this PyTorch installation")
+    if not os.path.isdir(SFT_DATA_DIR):
+        raise FileNotFoundError(f"SFT data directory not found: {SFT_DATA_DIR}. Run make_sft_dataset.py first.")
+    print(f"[*] Base checkpoint: {base_ckpt_path}")
+    print(f"[*] SFT data: {SFT_DATA_DIR}")
+    print(f"[*] Output directory: {out_dir}")
     actor, base_ckpt, gptconf = load_base()
     base_eval = evaluate(actor)
     print("\n[stage 0: pretrained base] greedy exact-match: " + fmt_eval(base_eval) + "   sampled: " + fmt_eval(base_eval, "sample"))

@@ -27,6 +27,20 @@ eval_iters = 200
 eval_only = False # if True, script exits right after the first eval
 always_save_checkpoint = True # if True, always save a checkpoint after each eval
 init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
+# Binary-addition improvements are opt-in so the older configs keep their behavior.
+mask_pad_targets = False
+pad_token_id = 5
+balanced_scale_sampling = False
+train_prob_2bit = 0.05
+train_prob_4bit = 0.10
+train_prob_8bit = 0.25
+train_prob_16bit = 0.60
+hard_carry_fraction_16 = 0.30
+hard_carry_min_run_16 = 10
+select_checkpoint_by_16bit_exact = False
+eval16_interval = 500
+eval16_examples = 512
+eval16_batch_size = 64
 # wandb logging
 wandb_log = False # disabled by default
 wandb_project = 'owt'
@@ -88,29 +102,131 @@ ctx = nullcontext()
 
 #data loader (probably not great for larger datasets memory-wise, but runs for now)
 def get_batch(split):
-    data_file = h5.File(data_file_path, 'r')
-    if split == 'train':
-        inputs = data_file['z_train'][:,:-1]
-        targets = data_file['z_train'][:,1:]
+    rows = train_sequences if split == 'train' else validation_sequences
+    if split == 'train' and balanced_scale_sampling:
+        ix = sample_training_rows(batch_size)
     else:
-        inputs = data_file['z_validation'][:,:-1]
-        targets = data_file['z_validation'][:,1:]
-    data_file.close()
-    ix = torch.randint(inputs.shape[0], (batch_size,))  #randomly select batch_size sequences
-    x = torch.stack([torch.from_numpy((inputs[i]).astype(np.int64)) for i in ix]) # batch of inputs
-    y = torch.stack([torch.from_numpy((targets[i]).astype(np.int64)) for i in ix]) # batch of targets
+        ix = np.random.randint(0, len(rows), size=batch_size)
+    batch = rows[ix].astype(np.int64)
+    x = torch.from_numpy(batch[:, :-1])
+    y = torch.from_numpy(batch[:, 1:])
+    # PAD follows EOS and is not part of the arithmetic response objective.
+    # Keep its valid token ID; model loss excludes it using ignore_index.
     x, y = x.to(device), y.to(device)
     return x, y
+
+
+def carry_run_for_row(row, width):
+    """Return the longest consecutive carry-out run in one padded equation row."""
+    plus_pos = width
+    a_bits = row[:plus_pos]
+    b_bits = row[plus_pos + 1:2 * plus_pos + 1]
+    carry = run = longest = 0
+    for bit_index in range(width):
+        a_bit = int(a_bits[width - 1 - bit_index])
+        b_bit = int(b_bits[width - 1 - bit_index])
+        carry = int(a_bit + b_bit + carry >= 2)
+        run = run + 1 if carry else 0
+        longest = max(longest, run)
+    return longest
+
+
+def index_training_rows(rows):
+    """Index complete equations by width and mark long-carry 16-bit rows."""
+    by_width = {2: [], 4: [], 8: [], 16: []}
+    hard16 = []
+    for row_index, row in enumerate(rows):
+        plus_positions = np.flatnonzero(row == 2)  # '+' in the fixed six-token vocabulary
+        if len(plus_positions) != 1:
+            continue
+        width = int(plus_positions[0])
+        if width not in by_width:
+            continue
+        by_width[width].append(row_index)
+        if width == 16 and carry_run_for_row(row, width) >= hard_carry_min_run_16:
+            hard16.append(row_index)
+    return {width: np.asarray(indices, dtype=np.int64) for width, indices in by_width.items()}, np.asarray(hard16, dtype=np.int64)
+
+
+def sample_training_rows(n):
+    """Sample widths to the configured mix and oversample long-carry 16-bit cases."""
+    widths = (2, 4, 8, 16)
+    probs = np.asarray((train_prob_2bit, train_prob_4bit, train_prob_8bit, train_prob_16bit), dtype=float)
+    available = np.asarray([len(train_rows_by_width[w]) > 0 for w in widths])
+    probs *= available
+    if probs.sum() <= 0:
+        raise RuntimeError("Balanced sampler found no usable width groups in z_train")
+    probs /= probs.sum()
+    chosen_widths = sampling_rng.choice(widths, size=n, p=probs)
+    chosen = np.empty(n, dtype=np.int64)
+    for i, width in enumerate(chosen_widths):
+        if width == 16 and len(hard16_indices) and sampling_rng.random() < hard_carry_fraction_16:
+            chosen[i] = sampling_rng.choice(hard16_indices)
+        else:
+            candidates = normal16_indices if width == 16 and len(normal16_indices) else train_rows_by_width[width]
+            chosen[i] = sampling_rng.choice(candidates)
+    return chosen
+
+
+# Keep the modest HDF5 arrays in memory; reopening and decoding them for every
+# micro-batch is unnecessary. The arrays also let the balanced sampler inspect
+# each complete equation once at startup.
+with h5.File(data_file_path, 'r') as data_file:
+    train_sequences = np.asarray(data_file['z_train'][:])
+    validation_sequences = np.asarray(data_file['z_validation'][:])
+if balanced_scale_sampling:
+    train_rows_by_width, hard16_indices = index_training_rows(train_sequences)
+    normal16_indices = np.setdiff1d(train_rows_by_width[16], hard16_indices, assume_unique=True)
+    print("Balanced training rows by width:", {w: len(ix) for w, ix in train_rows_by_width.items()})
+    print(f"16-bit long-carry rows (run >= {hard_carry_min_run_16}): {len(hard16_indices)}")
+else:
+    train_rows_by_width, hard16_indices, normal16_indices = {}, np.asarray([], dtype=np.int64), np.asarray([], dtype=np.int64)
+sampling_rng = np.random.default_rng(1337)
+
+
+def make_validation_16bit_set():
+    val_by_width, _ = index_training_rows(validation_sequences)
+    indices = val_by_width[16]
+    if len(indices) == 0:
+        raise RuntimeError("No 16-bit equations found in z_validation")
+    rng = np.random.default_rng(2026)
+    if len(indices) > eval16_examples:
+        indices = rng.choice(indices, size=eval16_examples, replace=False)
+    prompts, responses = [], []
+    for index in indices:
+        row = validation_sequences[index]
+        eq_pos = int(np.flatnonzero(row == 3)[0])
+        prompt = row[:eq_pos + 1]
+        response = row[eq_pos + 1:]
+        pad_positions = np.flatnonzero(response == pad_token_id)
+        if len(pad_positions):
+            response = response[:pad_positions[0]]
+        prompts.append(prompt.astype(np.int64))
+        responses.append(response.astype(np.int64))
+    # Prompt lengths are fixed for a given operand width, but answer lengths
+    # vary with the number of bits in the sum. Keep responses as a list instead
+    # of stacking arrays with different lengths.
+    return np.stack(prompts), responses
+
+
+if select_checkpoint_by_16bit_exact:
+    validation16_prompts, validation16_responses = make_validation_16bit_set()
+else:
+    validation16_prompts = np.empty((0, 0), dtype=np.int64)
+    validation16_responses = np.empty((0, 0), dtype=np.int64)
 
 # init these up here, can override if init_from='resume' (i.e. from a checkpoint)
 iter_num = 0
 best_val_loss = 1e9
+best_val_exact16 = -1.0
+best_val16_loss = 1e9
 
 # model init
 model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
                   bias=bias, vocab_size=None, dropout=dropout,
                   positional_embedding=positional_embedding,
-                  rope_learnable_freq=rope_learnable_freq, rope_theta=rope_theta)
+                  rope_learnable_freq=rope_learnable_freq, rope_theta=rope_theta,
+                  ignore_index=pad_token_id if mask_pad_targets else -1)
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -125,7 +241,8 @@ if init_from == 'scratch':
 elif init_from == 'resume':
     print(f"Resuming training from {out_dir}")
     # resume training from a checkpoint.
-    ckpt_path = os.path.join(out_dir, 'ckpt.pt')
+    latest_path = os.path.join(out_dir, 'ckpt_latest.pt')
+    ckpt_path = latest_path if os.path.exists(latest_path) else os.path.join(out_dir, 'ckpt.pt')
     checkpoint = torch.load(ckpt_path, map_location=device)
     checkpoint_model_args = checkpoint['model_args']
     # force these config attributes to be equal otherwise we can't even resume training
@@ -151,6 +268,8 @@ elif init_from == 'resume':
     model.load_state_dict(state_dict)
     iter_num = checkpoint['iter_num']
     best_val_loss = checkpoint['best_val_loss']
+    best_val_exact16 = checkpoint.get('best_val_exact16', best_val_exact16)
+    best_val16_loss = checkpoint.get('best_val16_loss', best_val16_loss)
 
 # Keep model parameters on the same device as batches from get_batch().
 model = model.to(device)
@@ -186,6 +305,26 @@ def estimate_loss():
     model.train()
     return out
 
+
+@torch.no_grad()
+def estimate_greedy_exact16(model_for_eval):
+    """Greedy exact-match accuracy on one fixed 16-bit validation subset."""
+    model_for_eval.eval()
+    correct = 0
+    n = len(validation16_prompts)
+    for start in range(0, n, eval16_batch_size):
+        stop = min(start + eval16_batch_size, n)
+        prompts = torch.as_tensor(validation16_prompts[start:stop], dtype=torch.long, device=device)
+        response_lengths = [len(response) for response in validation16_responses[start:stop]]
+        generated = model_for_eval.generate(
+            prompts, max_new_tokens=max(response_lengths), temperature=1.0, top_k=1
+        )[:, prompts.shape[1]:]
+        for batch_index, response in enumerate(validation16_responses[start:stop]):
+            target = torch.as_tensor(response, dtype=torch.long, device=device)
+            correct += int(torch.equal(generated[batch_index, :len(response)], target))
+    model_for_eval.train()
+    return 100.0 * correct / max(1, n)
+
 # learning rate decay scheduler (cosine with warmup)
 def get_lr(it):
     # 1) linear warmup for warmup_iters steps
@@ -216,6 +355,8 @@ training_loss = []
 training_iters = []
 validation_loss = []
 validation_iters = []
+validation16_accuracy = []
+validation16_iters = []
 while True:
 
     # determine and set the learning rate for this iteration
@@ -229,27 +370,59 @@ while True:
         print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
         validation_loss.append(losses['val'])
         validation_iters.append(iter_num)
+        improved_val_loss = losses['val'] < best_val_loss
+        if improved_val_loss:
+            best_val_loss = losses['val']
+
+        val_exact16 = None
+        improved_val_exact16 = False
+        if select_checkpoint_by_16bit_exact and iter_num % eval16_interval == 0:
+            val_exact16 = estimate_greedy_exact16(raw_model)
+            validation16_accuracy.append(val_exact16)
+            validation16_iters.append(iter_num)
+            improved_val_exact16 = (
+                val_exact16 > best_val_exact16
+                or (val_exact16 == best_val_exact16 and losses['val'] < best_val16_loss)
+            )
+            if improved_val_exact16:
+                best_val_exact16 = val_exact16
+                best_val16_loss = losses['val']
+            print(f"step {iter_num}: 16-bit greedy exact accuracy {val_exact16:.2f}% "
+                  f"(best {best_val_exact16:.2f}%)")
         if wandb_log:
-            wandb.log({
+            log_values = {
                 "iter": iter_num,
                 "train/loss": losses['train'],
                 "val/loss": losses['val'],
                 "lr": lr,
                 "mfu": running_mfu*100, # convert to percentage
-            })
-        if losses['val'] < best_val_loss or always_save_checkpoint:
-            best_val_loss = losses['val']
-            if iter_num > 0:
-                checkpoint = {
-                    'model': raw_model.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'model_args': model_args,
-                    'iter_num': iter_num,
-                    'best_val_loss': best_val_loss,
-                    'config': config,
-                }
-                print(f"saving checkpoint to {out_dir}")
-                torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
+            }
+            if val_exact16 is not None:
+                log_values['val/16bit_exact_accuracy'] = val_exact16
+            wandb.log(log_values)
+
+        checkpoint_payload = {
+            'model': raw_model.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'model_args': model_args,
+            'iter_num': iter_num,
+            'best_val_loss': best_val_loss,
+            'best_val_exact16': best_val_exact16,
+            'best_val16_loss': best_val16_loss,
+            'current_val_exact16': val_exact16,
+            'config': config,
+        }
+        if always_save_checkpoint:
+            # Resume from the most recent evaluation, while ckpt.pt remains the
+            # best 16-bit checkpoint when exact-accuracy selection is enabled.
+            torch.save(checkpoint_payload, os.path.join(out_dir, 'ckpt_latest.pt'))
+        if select_checkpoint_by_16bit_exact:
+            if improved_val_exact16:
+                print(f"saving best 16-bit checkpoint to {out_dir}/ckpt.pt")
+                torch.save(checkpoint_payload, os.path.join(out_dir, 'ckpt.pt'))
+        elif improved_val_loss or always_save_checkpoint:
+            print(f"saving checkpoint to {out_dir}")
+            torch.save(checkpoint_payload, os.path.join(out_dir, 'ckpt.pt'))
     if iter_num == 0 and eval_only:
         break
 
@@ -300,3 +473,6 @@ with h5.File(loss_trajectory_filepath, 'w') as f:
     f.create_dataset('training_iters', data=np.array(training_iters))
     f.create_dataset('validation_loss', data=np.array(validation_loss))
     f.create_dataset('validation_iters', data=np.array(validation_iters))
+    if validation16_iters:
+        f.create_dataset('validation16_exact_accuracy', data=np.array(validation16_accuracy))
+        f.create_dataset('validation16_iters', data=np.array(validation16_iters))

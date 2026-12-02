@@ -169,6 +169,7 @@ class GPTConfig:
     positional_embedding: str = "absolute" # "absolute" or "rope"
     rope_learnable_freq: bool = False
     rope_theta: float = 10000.0
+    ignore_index: int = -1
 
 class GPT(nn.Module):
 
@@ -250,7 +251,16 @@ class GPT(nn.Module):
         if targets is not None:
             # if we are given some desired targets also calculate the loss
             logits = self.lm_head(x)
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
+            flat_logits = logits.reshape(-1, logits.size(-1))
+            flat_targets = targets.reshape(-1)
+            # Replace ignored labels with an in-vocabulary placeholder before
+            # CE, then exclude them from the token mean. This avoids passing
+            # sentinel labels (including -1) into MPS cross-entropy kernels.
+            valid_targets = flat_targets.ne(self.config.ignore_index)
+            safe_targets = torch.where(valid_targets, flat_targets, torch.zeros_like(flat_targets))
+            token_losses = F.cross_entropy(flat_logits, safe_targets, reduction='none')
+            valid_weights = valid_targets.to(token_losses.dtype)
+            loss = (token_losses * valid_weights).sum() / valid_weights.sum().clamp_min(1.0)
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
