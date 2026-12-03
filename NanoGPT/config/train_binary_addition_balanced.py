@@ -21,8 +21,8 @@ rope_learnable_freq = False
 rope_theta = 10000.0
 
 learning_rate = 1e-3
-max_iters = 12000
-lr_decay_iters = 12000
+max_iters = 8000
+lr_decay_iters = 8000
 min_lr = 1e-4
 beta2 = 0.99
 warmup_iters = 150
