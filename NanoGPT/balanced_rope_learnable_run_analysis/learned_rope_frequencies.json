@@ -1,0 +1,31 @@
+{
+  "initial_pairs_with_period_below_52_tokens_per_head": 4,
+  "best": {
+    "iter_num": 4000,
+    "max_abs_log10_change": 0.06013096436463937,
+    "mean_abs_log10_change": 0.012883697685191946,
+    "per_layer_mean_abs_log10_change": [
+      0.011559750487889256,
+      0.01193405400101484,
+      0.010451383438917418,
+      0.017589602812946276
+    ],
+    "fastest_omega": 1.1092840433120728,
+    "slowest_omega": 0.00016967116971500218,
+    "pairs_with_period_below_52_tokens": 64
+  },
+  "latest": {
+    "iter_num": 8000,
+    "max_abs_log10_change": 0.0702422435962613,
+    "mean_abs_log10_change": 0.014470668102877367,
+    "per_layer_mean_abs_log10_change": [
+      0.012697319880300352,
+      0.013958807477294964,
+      0.011556172238293114,
+      0.019670372815621034
+    ],
+    "fastest_omega": 1.1154148578643799,
+    "slowest_omega": 0.0001695016835583374,
+    "pairs_with_period_below_52_tokens": 64
+  }
+}
