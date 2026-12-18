@@ -153,7 +153,10 @@ def main():
         params = ast.literal_eval(params.decode() if isinstance(params, bytes) else str(params))
     except Exception:
         params = {}
-    d_true, m = C.shape
+    m = C.shape[1]
+    # true number of distinct emission rows; for a lifted MTD file C has d^tau rows
+    # but only params['d'] distinct ones, and the oracle is a d-mixture of them
+    d_true = int(params.get("d", C.shape[0])) if isinstance(params, dict) else C.shape[0]
 
     # unigram marginal (training split, as a model would see it)
     p_uni = np.bincount(z_train.ravel(), minlength=m) / z_train.size
@@ -176,7 +179,7 @@ def main():
         t0 = time.time()
         line = uni_ppl / k
         if k >= d_true:
-            # b_t = filter prior, C = true C reproduces the oracle exactly
+            # b_t = filter prior (summed over duplicate rows), C = true C reproduces the oracle exactly
             rows.append(dict(d=k, line_ppl=line, floor_ppl=math.exp(oracle_ce),
                              floor_expected_ppl=math.exp(oracle_ent), init="true C (exact)",
                              fit_iters=0, seconds=0.0))
