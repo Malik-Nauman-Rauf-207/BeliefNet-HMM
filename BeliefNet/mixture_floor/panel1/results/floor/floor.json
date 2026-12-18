@@ -1,0 +1,106 @@
+{
+  "data": "panel1/data/data_panel1_d64_m128.h5",
+  "params": {
+    "d": 64,
+    "m": 128,
+    "lamda": 0.97,
+    "matrix_seed": 34534,
+    "Atemp": 0.01,
+    "Ctemp": 0.0075,
+    "min_sparsity_factor": 32,
+    "data_seed": 4234,
+    "n_train": 4000,
+    "n_validation": 400,
+    "n_test": 400,
+    "L": 256
+  },
+  "split": "validation",
+  "true_d": 64,
+  "m": 128,
+  "unigram_ppl": 67.56253905908335,
+  "oracle_ppl": 2.2339921468869277,
+  "oracle_expected_ppl": 2.231859316101899,
+  "line_binds_below_d": 30.24296175491569,
+  "settings": {
+    "fit_rows": 20000,
+    "restarts": 3,
+    "iters": 3000,
+    "eval_iters": 500,
+    "tol": 1e-07,
+    "seed": 0
+  },
+  "floors": [
+    {
+      "d": 2,
+      "line_ppl": 33.781269529541675,
+      "floor_ppl": 38.98560866761722,
+      "floor_expected_ppl": 39.01350068008717,
+      "init": "kmeans++",
+      "fit_iters": 175,
+      "seconds": 1.6454050540924072
+    },
+    {
+      "d": 4,
+      "line_ppl": 16.890634764770837,
+      "floor_ppl": 21.5802589390137,
+      "floor_expected_ppl": 21.55025534015274,
+      "init": "kmeans++",
+      "fit_iters": 150,
+      "seconds": 1.6779911518096924
+    },
+    {
+      "d": 8,
+      "line_ppl": 8.445317382385419,
+      "floor_ppl": 11.638163963432024,
+      "floor_expected_ppl": 11.621790547339797,
+      "init": "kmeans++",
+      "fit_iters": 225,
+      "seconds": 2.190730094909668
+    },
+    {
+      "d": 16,
+      "line_ppl": 4.222658691192709,
+      "floor_ppl": 6.394116955118061,
+      "floor_expected_ppl": 6.38813442869515,
+      "init": "kmeans++",
+      "fit_iters": 175,
+      "seconds": 3.3672358989715576
+    },
+    {
+      "d": 32,
+      "line_ppl": 2.1113293455963547,
+      "floor_ppl": 3.467341227807351,
+      "floor_expected_ppl": 3.461726360554121,
+      "init": "kmeans++",
+      "fit_iters": 875,
+      "seconds": 8.25299620628357
+    },
+    {
+      "d": 64,
+      "line_ppl": 1.0556646727981773,
+      "floor_ppl": 2.2339921468869277,
+      "floor_expected_ppl": 2.231859316101899,
+      "init": "true C (exact)",
+      "fit_iters": 0,
+      "seconds": 0.0
+    },
+    {
+      "d": 128,
+      "line_ppl": 0.5278323363990887,
+      "floor_ppl": 2.2339921468869277,
+      "floor_expected_ppl": 2.231859316101899,
+      "init": "true C (exact)",
+      "fit_iters": 0,
+      "seconds": 0.0
+    },
+    {
+      "d": 256,
+      "line_ppl": 0.26391616819954433,
+      "floor_ppl": 2.2339921468869277,
+      "floor_expected_ppl": 2.231859316101899,
+      "init": "true C (exact)",
+      "fit_iters": 0,
+      "seconds": 0.0
+    }
+  ]
+}
